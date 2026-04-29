@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Калькулятор доставки авто из Китая</title>
+<script src="https://unpkg.com/react@17/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@17/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet"/>
+<style>
+  body { background: #f9fafb; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+  input[type=text] { -webkit-appearance: none; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useMemo, useEffect, useRef } = React;
+
+const FALLBACK_USD = 91;
+const FALLBACK_EUR = 99;
+const FALLBACK_CNY = 12.5;
+
+const ACCEL_RATES = [
+  { min: 0,   max: 90,  rate: 0 },
+  { min: 90,  max: 150, rate: 61 },
+  { min: 150, max: 200, rate: 583 },
+  { min: 200, max: 300, rate: 955 },
+  { min: 300, max: Infinity, rate: 1628 },
+];
+
+function getAcciz(hp) {
+  for (const r of ACCEL_RATES) {
+    if (hp > r.min && hp <= r.max) return hp * r.rate;
+  }
+  return 0;
+}
+
+function getDutyNew(priceRub, volumeCc, eurRate) {
+  return Math.max(priceRub * 0.48, volumeCc * 3.0 * eurRate);
+}
+function getDuty35(volumeCc, eurRate) {
+  let rate;
+  if (volumeCc <= 1800) rate = 1.5;
+  else if (volumeCc <= 2300) rate = 2.5;
+  else if (volumeCc <= 3000) rate = 2.7;
+  else rate = 3.0;
+  return volumeCc * rate * eurRate;
+}
+function getDuty57(volumeCc, eurRate) {
+  let rate;
+  if (volumeCc <= 1000) rate = 3.0;
+  else if (volumeCc <= 1500) rate = 3.2;
+  else if (volumeCc <= 1800) rate = 3.5;
+  else if (volumeCc <= 2300) rate = 4.8;
+  else if (volumeCc <= 3000) rate = 5.0;
+  else rate = 5.7;
+  return volumeCc * rate * eurRate;
+}
+function getDutyRetro(volumeCc, eurRate) {
+  return Math.max(volumeCc * 0.5 * eurRate, 3000 * eurRate);
+}
+function getUtilFiz(ageKey) {
+  return ageKey === "<3" ? 3400 : 5200;
+}
+function getUtilYur(volumeCc, ageKey) {
+  const base = 20000;
+  const isNew = ageKey === "<3";
+  let coeff;
+  if (isNew) {
+    if (volumeCc <= 1000) coeff = 4.22;
+    else if (volumeCc <= 2000) coeff = 7.53;
+    else if (volumeCc <= 3000) coeff = 12.98;
+    else coeff = 17.51;
+  } else {
+    if (volumeCc <= 1000) coeff = 6.15;
+    else if (volumeCc <= 2000) coeff = 10.36;
+    else if (volumeCc <= 3000) coeff = 16.12;
+    else coeff = 24.01;
+  }
+  return base * coeff;
+}
+function getTamozhSbor(priceRub) {
+  if (priceRub <= 200000) return 1067;
+  if (priceRub <= 450000) return 2134;
+  if (priceRub <= 1200000) return 4269;
+  if (priceRub <= 2700000) return 11746;
+  if (priceRub <= 4200000) return 16524;
+  if (priceRub <= 5500000) return 21344;
+  if (priceRub <= 7000000) return 27540;
+  return 30000;
+}
+
+const LOGISTICS = {
+  auto: { label: "Автовоз (через Казахстан/Монголию)", min: 80000, max: 130000, days: "14–25 дней" },
+  rail: { label: "Ж/Д (контейнер)", min: 100000, max: 160000, days: "18–30 дней" },
+  sea:  { label: "Морем (Владивосток → Москва)", min: 120000, max: 200000, days: "30–50 дней" },
+};
+
+const SBKTS_COST = 35000;
+const EPTS_COST = 3000;
+const BROKER_COST = 50000;
+
+function fmt(n) {
+  return Math.round(n).toLocaleString("ru-RU") + " ₽";
+}
+
+function useNumericInput(defaultVal) {
+  const [raw, setRaw] = useState(String(defaultVal));
+  const value = raw === "" ? defaultVal : (parseInt(raw, 10) || defaultVal);
+  function onChange(e) {
+    const v = e.target.value.replace(/\D/g, "");
+    if (v === "") { setRaw(""); return; }
+    setRaw(String(parseInt(v, 10)));
+  }
+  function onBlur() {
+    if (raw === "" || raw === "0") setRaw(String(defaultVal));
+  }
+  return { raw, value, onChange, onBlur };
+}
+
+function Row({ label, value, sub, highlight, green }) {
+  return (
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",padding:"8px 0",borderBottom:"1px solid #f3f4f6"}}>
+      <div>
+        <span style={{fontSize:"13px",color: highlight ? "#dc2626" : "#374151",fontWeight: highlight ? "700" : "400"}}>{label}</span>
+        {sub && <div style={{fontSize:"11px",color:"#9ca3af",marginTop:"2px"}}>{sub}</div>}
+      </div>
+      <span style={{fontSize:"13px",marginLeft:"12px",whiteSpace:"nowrap",fontWeight:"600",color: highlight ? "#dc2626" : green ? "#16a34a" : "#111827"}}>{value}</span>
+    </div>
+  );
+}
+
+function RangeRow({ label, min, max, sub }) {
+  return (
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",padding:"8px 0",borderBottom:"1px solid #f3f4f6"}}>
+      <div>
+        <span style={{fontSize:"13px",color:"#374151"}}>{label}</span>
+        {sub && <div style={{fontSize:"11px",color:"#9ca3af",marginTop:"2px"}}>{sub}</div>}
+      </div>
+      <span style={{fontSize:"13px",marginLeft:"12px",whiteSpace:"nowrap",fontWeight:"600",color:"#1d4ed8"}}>{fmt(min)} – {fmt(max)}</span>
+    </div>
+  );
+}
+
+function InfoTooltip({ text }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => {
+    function handler(e) {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    }
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, []);
+  return (
+    <span ref={ref} style={{position:"relative",display:"inline-block",marginLeft:"4px",verticalAlign:"middle"}}>
+      <button
+        onClick={() => setOpen(v => !v)}
+        style={{width:"16px",height:"16px",borderRadius:"50%",background:"#e5e7eb",color:"#9ca3af",border:"none",cursor:"pointer",fontSize:"10px",fontWeight:"bold",display:"inline-flex",alignItems:"center",justifyContent:"center"}}
+      >!</button>
+      {open && (
+        <div style={{position:"absolute",zIndex:50,left:"20px",top:"0",width:"240px",background:"#fff",border:"1px solid #e5e7eb",borderRadius:"12px",boxShadow:"0 4px 16px rgba(0,0,0,0.12)",padding:"10px",fontSize:"11px",color:"#374151"}}>
+          {text}
+        </div>
+      )}
+    </span>
+  );
+}
+
+const card = {background:"#fff",borderRadius:"16px",padding:"16px",marginBottom:"12px",boxShadow:"0 1px 4px rgba(0,0,0,0.07)"};
+const label = {fontSize:"10px",fontWeight:"600",color:"#9ca3af",textTransform:"uppercase",letterSpacing:"0.05em",marginBottom:"8px"};
+const inputStyle = {width:"100%",border:"1px solid #e5e7eb",borderRadius:"12px",padding:"8px 12px",fontSize:"14px",outline:"none",boxSizing:"border-box"};
+
+function BtnGroup({ options, value, onChange }) {
+  return (
+    <div style={{display:"flex",flexWrap:"wrap",gap:"6px"}}>
+      {options.map(o => (
+        <button key={o.key} onClick={() => onChange(o.key)}
+          style={{padding:"6px 12px",borderRadius:"12px",fontSize:"12px",fontWeight:"500",border: value===o.key ? "1px solid #dc2626" : "1px solid #e5e7eb",background: value===o.key ? "#dc2626" : "#fff",color: value===o.key ? "#fff" : "#4b5563",cursor:"pointer"}}>
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function App() {
+  const [currency, setCurrency] = useState("CNY");
+  const [carType, setCarType] = useState("petrol");
+  const [ageKey, setAgeKey] = useState("<3");
+  const [owner, setOwner] = useState("fiz");
+  const [logistics, setLogistics] = useState("auto");
+
+  const volInput = useNumericInput(1600);
+  const hpInput = useNumericInput(150);
+  const kwInput = useNumericInput(110);
+  const priceInput = useNumericInput(2000000);
+
+  const [rates, setRates] = useState({ USD: FALLBACK_USD, EUR: FALLBACK_EUR, CNY: FALLBACK_CNY });
+  const [ratesStatus, setRatesStatus] = useState("loading");
+  const [ratesDate, setRatesDate] = useState("");
+
+  useEffect(() => {
+    fetch("https://api.allorigins.win/get?url=" + encodeURIComponent("https://www.cbr-xml-daily.ru/daily_json.js"))
+      .then(r => r.json())
+      .then(data => {
+        const obj = JSON.parse(data.contents);
+        const usd = obj.Valute.USD.Value;
+        const eur = obj.Valute.EUR.Value;
+        const cny = obj.Valute.CNY.Value / obj.Valute.CNY.Nominal;
+        setRates({ USD: usd, EUR: eur, CNY: cny });
+        setRatesDate(new Date(obj.Date).toLocaleDateString("ru-RU"));
+        setRatesStatus("ok");
+      })
+      .catch(() => setRatesStatus("fallback"));
+  }, []);
+
+  const isElectric = carType === "electric";
+  const isRetro = ageKey === "retro";
+
+  const priceRub = useMemo(() => {
+    const p = priceInput.value;
+    if (currency === "RUB") return p;
+    if (currency === "USD") return p * rates.USD;
+    if (currency === "EUR") return p * rates.EUR;
+    if (currency === "CNY") return p * rates.CNY;
+    return p;
+  }, [priceInput.value, currency, rates]);
+
+  const calc = useMemo(() => {
+    const vol = volInput.value;
+    const hp = isElectric ? Math.round(kwInput.value * 1.36) : hpInput.value;
+    const eur = rates.EUR;
+    let duty = 0, dutySub = "", acciz = 0;
+    if (isElectric) {
+      duty = 0; dutySub = "0% — льгота ЕАЭС для электромобилей (2026)"; acciz = 0;
+    } else if (isRetro) {
+      duty = getDutyRetro(vol, eur); dutySub = "0.5 €/куб.см, мин. 3 000 € (ТН ВЭД 8703 90)"; acciz = 0;
+    } else {
+      if (ageKey === "<3") { duty = getDutyNew(priceRub, vol, eur); dutySub = "48% от стоимости или 3.0 €/куб.см (макс.)"; }
+      else if (ageKey === "3-5") { duty = getDuty35(vol, eur); dutySub = "1.5–3.0 €/куб.см в зависимости от объёма"; }
+      else { duty = getDuty57(vol, eur); dutySub = "3.0–5.7 €/куб.см в зависимости от объёма"; }
+      acciz = getAcciz(hp);
+    }
+    const nds = (priceRub + duty + acciz) * 0.20;
+    const util = owner === "fiz" ? getUtilFiz(ageKey) : getUtilYur(vol, ageKey);
+    const sbor = getTamozhSbor(priceRub);
+    const customsTotal = duty + acciz + nds + util + sbor;
+    const logMin = LOGISTICS[logistics].min;
+    const logMax = LOGISTICS[logistics].max;
+    const docsTotal = SBKTS_COST + EPTS_COST + BROKER_COST;
+    const totalMin = priceRub + customsTotal + logMin + docsTotal;
+    const totalMax = priceRub + customsTotal + logMax + docsTotal;
+    return { duty, dutySub, acciz, nds, util, sbor, customsTotal, logMin, logMax, docsTotal, totalMin, totalMax };
+  }, [priceRub, volInput.value, hpInput.value, kwInput.value, ageKey, carType, owner, logistics, rates]);
+
+  const AGE_OPTIONS = [
+    { key: "<3",    label: "До 3 лет" },
+    { key: "3-5",   label: "3–5 лет ✅" },
+    { key: "5-7",   label: "5–7 лет" },
+    { key: "retro", label: "30+ лет 🏛" },
+  ];
+  const CAR_TYPES = [
+    { key: "petrol",   label: "Бензин" },
+    { key: "diesel",   label: "Дизель" },
+    { key: "electric", label: "Электро ⚡" },
+    { key: "hybrid",   label: "Гибрид" },
+  ];
+
+  return (
+    <div style={{minHeight:"100vh",background:"#f9fafb",padding:"16px 12px"}}>
+      <div style={{maxWidth:"480px",margin:"0 auto"}}>
+
+        {/* Header */}
+        <div style={{background:"linear-gradient(135deg,#dc2626,#991b1b)",borderRadius:"20px",padding:"20px",marginBottom:"12px",color:"#fff",boxShadow:"0 4px 20px rgba(220,38,38,0.3)"}}>
+          <div style={{fontSize:"18px",fontWeight:"700"}}>🚗 Калькулятор доставки авто из Китая</div>
+          <div style={{fontSize:"11px",color:"#fca5a5",marginTop:"4px"}}>Под ключ в Москве · Таможня + Логистика + Документы</div>
+          <div style={{fontSize:"11px",color:"#fecaca",marginTop:"8px"}}>
+            {ratesStatus === "ok"
+              ? `Курс ЦБ РФ на ${ratesDate}: 1 USD = ${rates.USD.toFixed(2)} ₽ · 1 EUR = ${rates.EUR.toFixed(2)} ₽ · 1 CNY = ${rates.CNY.toFixed(4)} ₽`
+              : ratesStatus === "fallback"
+              ? `Курс ЦБ РФ недоступен, резервные значения: 1 USD ≈ ${FALLBACK_USD} ₽ · 1 EUR ≈ ${FALLBACK_EUR} ₽ · 1 CNY ≈ ${FALLBACK_CNY} ₽`
+              : "Загрузка курсов ЦБ РФ..."}
+          </div>
+        </div>
+
+        {/* Цена */}
+        <div style={card}>
+          <div style={label}>💰 Стоимость автомобиля</div>
+          <BtnGroup options={["CNY","USD","EUR","RUB"].map(c=>({key:c,label:c}))} value={currency} onChange={setCurrency} />
+          <input type="text" inputMode="numeric" value={priceInput.raw} onChange={priceInput.onChange} onBlur={priceInput.onBlur} style={{...inputStyle,marginTop:"10px"}} placeholder={"Цена в "+currency} />
+          <div style={{fontSize:"11px",color:"#9ca3af",marginTop:"4px"}}>≈ {fmt(priceRub)}</div>
+        </div>
+
+        {/* Тип двигателя + параметры */}
+        <div style={card}>
+          <div style={label}>⛽ Тип двигателя</div>
+          <BtnGroup options={CAR_TYPES} value={carType} onChange={setCarType} />
+          {isElectric && (
+            <div style={{marginTop:"8px",background:"#f0fdf4",border:"1px solid #bbf7d0",borderRadius:"12px",padding:"8px",fontSize:"11px",color:"#15803d"}}>
+              ⚡ Нулевая ввозная пошлина (льгота ЕАЭС 2026). Акциз не взимается. Мощность укажите в кВт — калькулятор автоматически переведёт в л.с. (1 кВт = 1.36 л.с.).
+            </div>
+          )}
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"10px",marginTop:"12px"}}>
+            <div>
+              <div style={{fontSize:"11px",color:"#6b7280",marginBottom:"4px"}}>Объём двигателя (куб.см)</div>
+              <input type="text" inputMode="numeric" value={volInput.raw} onChange={volInput.onChange} onBlur={volInput.onBlur} style={inputStyle} />
+            </div>
+            {!isElectric && !isRetro && (
+              <div>
+                <div style={{fontSize:"11px",color:"#6b7280",marginBottom:"4px"}}>Мощность (л.с.)</div>
+                <input type="text" inputMode="numeric" value={hpInput.raw} onChange={hpInput.onChange} onBlur={hpInput.onBlur} style={inputStyle} />
+              </div>
+            )}
+            {isElectric && (
+              <div>
+                <div style={{fontSize:"11px",color:"#6b7280",marginBottom:"4px"}}>Мощность (кВт)</div>
+                <input type="text" inputMode="numeric" value={kwInput.raw} onChange={kwInput.onChange} onBlur={kwInput.onBlur} style={inputStyle} />
+                <div style={{fontSize:"11px",color:"#9ca3af",marginTop:"2px"}}>≈ {Math.round(kwInput.value * 1.36)} л.с.</div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Возраст */}
+        <div style={card}>
+          <div style={label}>📅 Возраст автомобиля</div>
+          <BtnGroup options={AGE_OPTIONS} value={ageKey} onChange={setAgeKey} />
+          {isRetro && (
+            <div style={{marginTop:"8px",background:"#fffbeb",border:"1px solid #fde68a",borderRadius:"12px",padding:"8px",fontSize:"11px",color:"#92400e"}}>
+              🏛 Льготная пошлина 0.5 €/куб.см (мин. 3 000 €) по ТН ВЭД 8703 90
+              <InfoTooltip text="ТН ВЭД 8703 90 — код товарной номенклатуры для легковых автомобилей старше 30 лет (ретро/раритет). Льготная ставка пошлины 0.5 €/куб.см (минимум 3 000 €). Акциз не взимается. Автомобиль должен соответствовать критериям ретро по году выпуска." />
+              . Акциз не взимается.
+            </div>
+          )}
+        </div>
+
+        {/* Покупатель */}
+        <div style={card}>
+          <div style={label}>👤 Тип покупателя</div>
+          <BtnGroup options={[{key:"fiz",label:"Физическое лицо"},{key:"yur",label:"Юридическое лицо"}]} value={owner} onChange={setOwner} />
+        </div>
+
+        {/* Логистика */}
+        <div style={card}>
+          <div style={label}>🚢 Способ доставки</div>
+          <BtnGroup options={Object.entries(LOGISTICS).map(([k,v])=>({key:k,label:v.label.split(" ")[0]}))} value={logistics} onChange={setLogistics} />
+          <div style={{fontSize:"11px",color:"#9ca3af",marginTop:"6px"}}>{LOGISTICS[logistics].label} · {LOGISTICS[logistics].days}</div>
+        </div>
+
+        {/* Детализация */}
+        <div style={card}>
+          <div style={label}>📊 Детализация расходов</div>
+          <div style={{fontSize:"11px",fontWeight:"600",color:"#9ca3af",textTransform:"uppercase",marginBottom:"4px"}}>🛃 Таможенные платежи</div>
+          <Row label="Ввозная пошлина" value={fmt(calc.duty)} sub={calc.dutySub} />
+          {!isElectric && !isRetro && <Row label="Акциз" value={fmt(calc.acciz)} sub="зависит от мощности (л.с.)" />}
+          {isElectric && <Row label="Акциз" value="0 ₽" green sub="электромобили освобождены" />}
+          {isRetro && <Row label="Акциз" value="0 ₽" green sub="ретро-авто освобождены" />}
+          <Row label="НДС (20%)" value={fmt(calc.nds)} sub="от (цена + пошлина + акциз)" />
+          <Row label="Утилизационный сбор" value={fmt(calc.util)} sub={owner === "fiz" ? "физ. лицо" : "юр. лицо"} />
+          <Row label="Таможенный сбор" value={fmt(calc.sbor)} sub="за оформление декларации" />
+          <Row label="Итого таможня" value={fmt(calc.customsTotal)} highlight />
+
+          <div style={{fontSize:"11px",fontWeight:"600",color:"#9ca3af",textTransform:"uppercase",margin:"12px 0 4px"}}>🚢 Логистика</div>
+          <RangeRow label={LOGISTICS[logistics].label} min={calc.logMin} max={calc.logMax} sub={LOGISTICS[logistics].days} />
+
+          <div style={{fontSize:"11px",fontWeight:"600",color:"#9ca3af",textTransform:"uppercase",margin:"12px 0 4px"}}>📄 Документы</div>
+          <Row label="СБКТС" value={fmt(SBKTS_COST)} />
+          <Row label="ЭПТС" value={fmt(EPTS_COST)} />
+          <Row label="Таможенный брокер" value={fmt(BROKER_COST)} sub="от 50 000 ₽" />
+          <Row label="Итого документы" value={fmt(calc.docsTotal)} />
+        </div>
+
+        {/* Итого */}
+        <div style={{background:"linear-gradient(135deg,#dc2626,#991b1b)",borderRadius:"20px",padding:"20px",color:"#fff",boxShadow:"0 4px 20px rgba(220,38,38,0.3)",marginBottom:"12px"}}>
+          <div style={{fontSize:"12px",color:"#fca5a5",marginBottom:"4px"}}>💵 ИТОГО под ключ в Москве</div>
+          <div style={{fontSize:"32px",fontWeight:"700"}}>{fmt(calc.totalMin)}</div>
+          <div style={{fontSize:"14px",color:"#fca5a5"}}>— {fmt(calc.totalMax)}</div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:"8px",marginTop:"12px",textAlign:"center"}}>
+            {[["Авто",fmt(priceRub)],["Таможня",fmt(calc.customsTotal)],["Доставка+Docs",fmt(calc.logMin+calc.docsTotal)+" –\n"+fmt(calc.logMax+calc.docsTotal)]].map(([t,v])=>(
+              <div key={t} style={{background:"rgba(0,0,0,0.2)",borderRadius:"10px",padding:"8px"}}>
+                <div style={{fontSize:"10px",color:"#fca5a5"}}>{t}</div>
+                <div style={{fontSize:"11px",fontWeight:"700"}}>{v}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Советы */}
+        <div style={{background:"#fffbeb",border:"1px solid #fde68a",borderRadius:"16px",padding:"16px",fontSize:"12px",color:"#92400e",marginBottom:"12px"}}>
+          <div style={{fontWeight:"700",marginBottom:"8px"}}>💡 Советы по экономии</div>
+          <div>✅ <b>Возраст 3–5 лет</b> — самые низкие ставки пошлины</div>
+          <div style={{marginTop:"4px"}}>✅ <b>Объём до 1.8 л</b> — минимальный акциз и пошлина</div>
+          <div style={{marginTop:"4px"}}>✅ <b>Электромобили</b> — нулевая ввозная пошлина (льгота ЕАЭС 2026)</div>
+          <div style={{marginTop:"4px"}}>✅ <b>Раритеты 30+ лет</b> — пошлина 0.5 €/куб.см, акциз не взимается</div>
+          <div style={{marginTop:"4px"}}>⚠️ Авто 7–29 лет — пошлина резко возрастает, невыгодно</div>
+          <div style={{marginTop:"4px"}}>⚠️ Новые авто (до 3 лет) — пошлина 48% от стоимости</div>
+        </div>
+
+        <div style={{textAlign:"center",fontSize:"11px",color:"#9ca3af",paddingBottom:"20px"}}>
+          Расчёт носит справочный характер · Ставки актуальны на 2026 год<br/>
+          Источники: ЕАЭС, ФТС России, ТН ВЭД · Курсы: ЦБ РФ
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.render(<App />, document.getElementById("root"));
+</script>
+</body>
+</html>
